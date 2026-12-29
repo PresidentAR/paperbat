@@ -354,6 +354,127 @@ fn active_stage_el(idx: usize) -> Option<web_sys::Element> {
         .get_element_by_id(&format!("pdf-page-stage-{idx}"))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ZoomAnchor {
+    tab_id: String,
+    page_idx: usize,
+    frac_x: f64,
+    frac_y: f64,
+    extra_dx: f64,
+    extra_dy: f64,
+    anchor_client_x: f64,
+    anchor_client_y: f64,
+}
+
+fn resolve_zoom_anchor_client(
+    vp_left: f64,
+    vp_top: f64,
+    vp_width: f64,
+    vp_height: f64,
+    pointer: Option<(f64, f64)>,
+) -> (f64, f64) {
+    if let Some((px, py)) = pointer
+        && px >= vp_left
+        && px <= vp_left + vp_width
+        && py >= vp_top
+        && py <= vp_top + vp_height
+    {
+        return (px, py);
+    }
+    (vp_left + vp_width * 0.5, vp_top + vp_height * 0.5)
+}
+
+fn find_anchor_page<F>(page_count: usize, anchor_client_y: f64, mut rect_y: F) -> Option<usize>
+where
+    F: FnMut(usize) -> Option<(f64, f64)>,
+{
+    if page_count == 0 {
+        return None;
+    }
+
+    // Binary search keeps capture fast on long PDFs; fall back if a stage node is missing.
+    let mut lo = 0usize;
+    let mut hi = page_count;
+    let mut missing = false;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let Some((_, bottom)) = rect_y(mid) else {
+            missing = true;
+            break;
+        };
+        if bottom < anchor_client_y {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if missing {
+        let mut best: Option<(usize, f64)> = None;
+        for i in 0..page_count {
+            let Some((top, bottom)) = rect_y(i) else {
+                continue;
+            };
+            if top <= anchor_client_y && anchor_client_y <= bottom {
+                return Some(i);
+            }
+            let dist = if anchor_client_y < top {
+                top - anchor_client_y
+            } else {
+                anchor_client_y - bottom
+            };
+            if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((i, dist));
+            }
+        }
+        return best.map(|(idx, _)| idx);
+    }
+
+    if lo == page_count {
+        return Some(page_count - 1);
+    }
+    if lo == 0 {
+        return Some(0);
+    }
+    let Some((cur_top, _)) = rect_y(lo) else {
+        return Some(lo);
+    };
+    if cur_top <= anchor_client_y {
+        return Some(lo);
+    }
+    let Some((_, prev_bottom)) = rect_y(lo - 1) else {
+        return Some(lo);
+    };
+    if anchor_client_y - prev_bottom <= cur_top - anchor_client_y {
+        Some(lo - 1)
+    } else {
+        Some(lo)
+    }
+}
+
+fn capture_axis_anchor(anchor_pos: f64, rect_start: f64, rect_size: f64) -> (f64, f64) {
+    if rect_size <= 0.0 || anchor_pos < rect_start {
+        (0.0, anchor_pos - rect_start)
+    } else if anchor_pos > rect_start + rect_size {
+        (1.0, anchor_pos - (rect_start + rect_size))
+    } else {
+        ((anchor_pos - rect_start) / rect_size, 0.0)
+    }
+}
+
+fn compute_anchored_scroll_target(
+    current_scroll: f64,
+    new_rect_start: f64,
+    new_rect_size: f64,
+    frac: f64,
+    extra: f64,
+    anchor_client: f64,
+) -> i32 {
+    let new_point = new_rect_start + frac * new_rect_size + extra;
+    let delta = new_point - anchor_client;
+    (current_scroll + delta).round().max(0.0) as i32
+}
+
 fn format_font_size(v: f32) -> String {
     if (v - v.round()).abs() < 0.05 {
         format!("{}", v.round() as i32)
@@ -892,6 +1013,8 @@ pub fn DocumentStudio(
     let (zoom, set_zoom) = signal::<f32>(init_zoom);
     let (visual_zoom, set_visual_zoom) = signal::<f32>(init_zoom);
     let zoom_debounce_id = StoredValue::new_local(None::<i32>);
+    let pending_zoom_anchor = StoredValue::new_local(None::<ZoomAnchor>);
+    let zoom_anchor_raf_id = StoredValue::new_local(None::<i32>);
     let pinch_start_dist = StoredValue::new_local(None::<f64>);
     let pinch_start_zoom = StoredValue::new_local(init_zoom);
     let (rendered_pages, set_rendered_pages) = signal::<HashMap<u32, RenderedPage>>(HashMap::new());
@@ -1829,6 +1952,13 @@ pub fn DocumentStudio(
             set_pages.set(new_pages);
             set_dirty_order.set(false);
             if tab_changed {
+                pending_zoom_anchor.set_value(None);
+                if let Some(raf_id) = zoom_anchor_raf_id.get_value() {
+                    zoom_anchor_raf_id.set_value(None);
+                    if let Some(w) = web_sys::window() {
+                        let _ = w.cancel_animation_frame(raf_id);
+                    }
+                }
                 set_active_index.set(0);
                 set_rendered_pages.set(HashMap::new());
                 set_search_hits.set(Vec::new());
@@ -2443,6 +2573,146 @@ pub fn DocumentStudio(
         });
     };
 
+    let capture_zoom_anchor_at = move |pointer: Option<(f64, f64)>| -> Option<ZoomAnchor> {
+        if organize_grid_open.get_untracked() {
+            return None;
+        }
+        let v = viewer_ref.get_untracked()?;
+        let vr = v.get_bounding_client_rect();
+        if vr.width() <= 0.0 || vr.height() <= 0.0 {
+            return None;
+        }
+        let (ax, ay) =
+            resolve_zoom_anchor_client(vr.left(), vr.top(), vr.width(), vr.height(), pointer);
+        let page_idx = if presentation_mode.get_untracked() {
+            active_index.get_untracked()
+        } else {
+            find_anchor_page(pages.with_untracked(Vec::len), ay, |i| {
+                active_stage_el(i).map(|el| {
+                    let r = el.get_bounding_client_rect();
+                    (r.top(), r.bottom())
+                })
+            })?
+        };
+        let r = active_stage_el(page_idx)?.get_bounding_client_rect();
+        let (frac_x, extra_dx) = capture_axis_anchor(ax, r.left(), r.width());
+        let (frac_y, extra_dy) = capture_axis_anchor(ay, r.top(), r.height());
+        Some(ZoomAnchor {
+            tab_id: tab.with_untracked(|t| t.id.clone()),
+            page_idx,
+            frac_x,
+            frac_y,
+            extra_dx,
+            extra_dy,
+            anchor_client_x: ax,
+            anchor_client_y: ay,
+        })
+    };
+
+    let schedule_zoom_anchor_restore = move || {
+        if zoom_anchor_raf_id.get_value().is_some() {
+            return;
+        }
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        // Wait one rAF so Leptos flushes reactive page-stage dimensions before reading rects.
+        let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = zoom_anchor_raf_id.try_set_value(None);
+            let mut taken = None;
+            let _ = pending_zoom_anchor.try_update_value(|slot| {
+                taken = slot.take();
+            });
+            let Some(anchor) = taken else {
+                return;
+            };
+            if tab.try_with_untracked(|t| t.id == anchor.tab_id) != Some(true) {
+                return;
+            }
+            let Some(v) = viewer_ref.try_get_untracked().flatten() else {
+                return;
+            };
+            let Some(stage) = active_stage_el(anchor.page_idx) else {
+                return;
+            };
+            let nr = stage.get_bounding_client_rect();
+            let _ = programmatic_scroll_until.try_set_value(js_sys::Date::now() + 250.0);
+            let next_top = compute_anchored_scroll_target(
+                v.scroll_top() as f64,
+                nr.top(),
+                nr.height(),
+                anchor.frac_y,
+                anchor.extra_dy,
+                anchor.anchor_client_y,
+            );
+            let next_left = compute_anchored_scroll_target(
+                v.scroll_left() as f64,
+                nr.left(),
+                nr.width(),
+                anchor.frac_x,
+                anchor.extra_dx,
+                anchor.anchor_client_x,
+            );
+            v.set_scroll_top(next_top);
+            v.set_scroll_left(next_left);
+        });
+        if let Ok(id) = win.request_animation_frame(cb.as_ref().unchecked_ref()) {
+            zoom_anchor_raf_id.set_value(Some(id));
+        }
+    };
+
+    let apply_anchored_zoom = move |target: f32, anchor: Option<(f64, f64)>, debounced: bool| {
+        let clamped = target.clamp(0.3, 4.0);
+        let prev_vis = visual_zoom.get_untracked();
+        if (clamped - prev_vis).abs() < 1e-4 {
+            if !debounced && (clamped - zoom.get_untracked()).abs() >= 1e-4 {
+                if let Some(old_id) = zoom_debounce_id.get_value() {
+                    zoom_debounce_id.set_value(None);
+                    if let Some(win) = web_sys::window() {
+                        win.clear_timeout_with_handle(old_id);
+                    }
+                }
+                set_zoom.set(clamped);
+            }
+            return;
+        }
+        // Keep the first un-restored anchor across same-frame ticks so intermediate layouts are not sampled.
+        if pending_zoom_anchor.get_value().is_none() {
+            pending_zoom_anchor.set_value(capture_zoom_anchor_at(anchor));
+        }
+        // Suppress shrink-induced scroll events before mutating visual_zoom so active_index does not drift.
+        programmatic_scroll_until.set_value(js_sys::Date::now() + 250.0);
+        set_visual_zoom.set(clamped);
+        if debounced {
+            if let Some(win) = web_sys::window() {
+                if let Some(old_id) = zoom_debounce_id.get_value() {
+                    win.clear_timeout_with_handle(old_id);
+                }
+                let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                    let _ = zoom_debounce_id.try_set_value(None);
+                    set_zoom.try_set(clamped);
+                });
+                if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    130,
+                ) {
+                    zoom_debounce_id.set_value(Some(id));
+                }
+            }
+        } else {
+            if let Some(old_id) = zoom_debounce_id.get_value() {
+                zoom_debounce_id.set_value(None);
+                if let Some(win) = web_sys::window() {
+                    win.clear_timeout_with_handle(old_id);
+                }
+            }
+            set_zoom.set(clamped);
+        }
+        if pending_zoom_anchor.get_value().is_some() {
+            schedule_zoom_anchor_restore();
+        }
+    };
+
     // Keyboard shortcuts scoped to DocumentStudio (cleaned up cleanly on unmount)
     let key_handle =
         window_event_listener(leptos::ev::keydown, move |e: web_sys::KeyboardEvent| {
@@ -2487,18 +2757,14 @@ pub fn DocumentStudio(
             }
             if ctrl && (key == "=" || key == "+") {
                 e.prevent_default();
-                set_zoom.update(|z| {
-                    let snapped = (*z * 10.0).round() / 10.0;
-                    *z = (snapped + 0.10).clamp(0.3, 4.0);
-                });
+                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
+                apply_anchored_zoom(snapped + 0.10, None, false);
                 return;
             }
             if ctrl && key == "-" {
                 e.prevent_default();
-                set_zoom.update(|z| {
-                    let snapped = (*z * 10.0).round() / 10.0;
-                    *z = (snapped - 0.10).clamp(0.3, 4.0);
-                });
+                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
+                apply_anchored_zoom(snapped - 0.10, None, false);
                 return;
             }
             if key == "F11" || (ctrl && key.eq_ignore_ascii_case("l")) {
@@ -2563,7 +2829,7 @@ pub fn DocumentStudio(
             }
             if ctrl && key == "1" {
                 e.prevent_default();
-                set_zoom.set(1.0);
+                apply_anchored_zoom(1.0, None, false);
                 return;
             }
             if ctrl && key == "2" {
@@ -2577,7 +2843,7 @@ pub fn DocumentStudio(
                         (vw / pw).clamp(0.4, 3.0)
                     })
                     .unwrap_or(1.35);
-                set_zoom.set(fit_w);
+                apply_anchored_zoom(fit_w, None, false);
                 return;
             }
             if ctrl && key == "0" {
@@ -2592,7 +2858,7 @@ pub fn DocumentStudio(
                         (vw / pw).min(vh / ph).clamp(0.4, 3.0)
                     })
                     .unwrap_or(1.15);
-                set_zoom.set(fit_p);
+                apply_anchored_zoom(fit_p, None, false);
                 return;
             }
             if key == "Escape" {
@@ -2746,30 +3012,10 @@ pub fn DocumentStudio(
         });
     on_cleanup(move || key_handle.remove());
 
-    // Keep visual_zoom synced whenever crisp zoom is changed via buttons or shortcuts
+    // Keep visual_zoom synced whenever crisp zoom is changed externally (e.g. tab/prefs restore).
     Effect::new(move |_| {
         set_visual_zoom.set(zoom.get());
     });
-
-    // Smooth 60 FPS visual pinch-zoom with 130ms debounced crisp hayro re-render
-    let schedule_pinch_zoom = move |target: f32| {
-        let clamped = target.clamp(0.3, 4.0);
-        set_visual_zoom.set(clamped);
-        if let Some(win) = web_sys::window() {
-            if let Some(old_id) = zoom_debounce_id.get_value() {
-                win.clear_timeout_with_handle(old_id);
-            }
-            let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
-                set_zoom.try_set(clamped);
-            });
-            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.as_ref().unchecked_ref(),
-                130,
-            ) {
-                zoom_debounce_id.set_value(Some(id));
-            }
-        }
-    };
 
     // Windows Precision Touchpad / macOS Trackpad pinch-to-zoom + exact ±10% Ctrl+MouseWheel
     // AND smooth slide-deck wheel navigation when scrolling past the edge of a page (PowerPoint PDFs).
@@ -2796,7 +3042,11 @@ pub fn DocumentStudio(
                         let factor = (-dy * 0.0045).exp();
                         cur * factor
                     };
-                    schedule_pinch_zoom(next);
+                    apply_anchored_zoom(
+                        next,
+                        Some((e.client_x() as f64, e.client_y() as f64)),
+                        true,
+                    );
                     return;
                 }
                 // Non-Ctrl scroll: only flip slides at page edges in Presentation Mode;
@@ -2848,7 +3098,7 @@ pub fn DocumentStudio(
             move |e: web_sys::Event| {
                 e.prevent_default();
                 if let Some(base) = gesture_base.try_get_value() {
-                    schedule_pinch_zoom(base * gesture_scale(&e));
+                    apply_anchored_zoom(base * gesture_scale(&e), None, true);
                 }
             },
         );
@@ -2893,6 +3143,12 @@ pub fn DocumentStudio(
             {
                 w.clear_timeout_with_handle(old_id);
             }
+            if let Some(raf_id) = zoom_anchor_raf_id.get_value()
+                && let Some(w) = web_sys::window()
+            {
+                let _ = w.cancel_animation_frame(raf_id);
+            }
+            pending_zoom_anchor.set_value(None);
         });
     }
 
@@ -6751,9 +7007,15 @@ pub fn DocumentStudio(
                                 ev.prevent_default();
                                 let dx = (t1.client_x() - t0.client_x()) as f64;
                                 let dy = (t1.client_y() - t0.client_y()) as f64;
+                                let mid_x = (t0.client_x() + t1.client_x()) as f64 * 0.5;
+                                let mid_y = (t0.client_y() + t1.client_y()) as f64 * 0.5;
                                 let dist = (dx * dx + dy * dy).sqrt().max(1.0);
                                 let ratio = (dist / start_dist) as f32;
-                                schedule_pinch_zoom(pinch_start_zoom.get_value() * ratio);
+                                apply_anchored_zoom(
+                                    pinch_start_zoom.get_value() * ratio,
+                                    Some((mid_x, mid_y)),
+                                    true,
+                                );
                             }
                         }
                         on:touchend=move |ev: web_sys::TouchEvent| {
@@ -8295,10 +8557,10 @@ pub fn DocumentStudio(
                         <button
                             type="button"
                             class="rail-btn"
-                            on:click=move |_| set_zoom.update(|z| {
-                                let snapped = (*z * 10.0).round() / 10.0;
-                                *z = (snapped + 0.10).clamp(0.3, 4.0);
-                            })
+                            on:click=move |_| {
+                                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
+                                apply_anchored_zoom(snapped + 0.10, None, false);
+                            }
                             title=move || i18n.t("studio.rail.zoom_in", "Zoom in +10% (Ctrl+= or Ctrl+Scroll Up)")
                         >
                             {svg_icon(IC_ZOOM_IN, 16, "currentColor")}
@@ -8307,7 +8569,7 @@ pub fn DocumentStudio(
                             type="button"
                             class="rail-btn"
                             style="font-size:10px;font-weight:600;padding:2px 0"
-                            on:click=move |_| set_zoom.set(1.0)
+                            on:click=move |_| apply_anchored_zoom(1.0, None, false)
                             title=move || i18n.t("studio.rail.zoom_reset", "Reset zoom to 100% (Ctrl+1)")
                         >
                             {move || format!("{}%", (visual_zoom.get() * 100.0).round() as i32)}
@@ -8315,10 +8577,10 @@ pub fn DocumentStudio(
                         <button
                             type="button"
                             class="rail-btn"
-                            on:click=move |_| set_zoom.update(|z| {
-                                let snapped = (*z * 10.0).round() / 10.0;
-                                *z = (snapped - 0.10).clamp(0.3, 4.0);
-                            })
+                            on:click=move |_| {
+                                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
+                                apply_anchored_zoom(snapped - 0.10, None, false);
+                            }
                             title=move || i18n.t("studio.rail.zoom_out", "Zoom out -10% (Ctrl+- or Ctrl+Scroll Down)")
                         >
                             {svg_icon(IC_ZOOM_OUT, 16, "currentColor")}
@@ -9147,5 +9409,187 @@ mod render_window_tests {
             .filter(|&&p| keep_rendered_page(&unique, 250, 10, p))
             .count();
         assert_eq!(kept, 21);
+    }
+}
+
+#[cfg(test)]
+mod zoom_anchor_tests {
+    use super::{
+        capture_axis_anchor, compute_anchored_scroll_target, find_anchor_page,
+        resolve_zoom_anchor_client,
+    };
+
+    const TOP_PAD: f64 = 24.0;
+    const GAP: f64 = 20.0;
+    const VP_TOP: f64 = 100.0;
+    const VP_HEIGHT: f64 = 700.0;
+
+    fn page_rect_y(page_heights: &[f64], zoom: f64, scroll_top: f64, idx: usize) -> (f64, f64) {
+        let mut y = TOP_PAD;
+        for &h in &page_heights[..idx] {
+            y += h * zoom + GAP;
+        }
+        let top = VP_TOP + y - scroll_top;
+        (top, top + page_heights[idx] * zoom)
+    }
+
+    fn initial_scroll_for_page(
+        page_heights: &[f64],
+        zoom: f64,
+        idx: usize,
+        frac: f64,
+        anchor_y: f64,
+    ) -> f64 {
+        let mut y = TOP_PAD;
+        for &h in &page_heights[..idx] {
+            y += h * zoom + GAP;
+        }
+        y + frac * page_heights[idx] * zoom - (anchor_y - VP_TOP)
+    }
+
+    #[test]
+    fn zoom_in_from_page_35_pins_page_position() {
+        let heights = vec![841.89; 150];
+        let anchor_y = VP_TOP + VP_HEIGHT * 0.5;
+        let target_idx = 34; // 1-indexed page 35
+        let target_frac = 0.35;
+        let mut zoom = 1.5;
+        let mut scroll_top =
+            initial_scroll_for_page(&heights, zoom, target_idx, target_frac, anchor_y);
+
+        for next_zoom in [1.6, 1.7, 1.8, 1.9, 2.0] {
+            let page_idx = find_anchor_page(heights.len(), anchor_y, |i| {
+                Some(page_rect_y(&heights, zoom, scroll_top, i))
+            })
+            .unwrap();
+            assert_eq!(page_idx, target_idx);
+            let (old_top, old_bottom) = page_rect_y(&heights, zoom, scroll_top, page_idx);
+            let (frac_y, extra_dy) = capture_axis_anchor(anchor_y, old_top, old_bottom - old_top);
+
+            zoom = next_zoom;
+            let (new_top, new_bottom) = page_rect_y(&heights, zoom, scroll_top, page_idx);
+            scroll_top = compute_anchored_scroll_target(
+                scroll_top,
+                new_top,
+                new_bottom - new_top,
+                frac_y,
+                extra_dy,
+                anchor_y,
+            ) as f64;
+
+            let (pinned_top, pinned_bottom) = page_rect_y(&heights, zoom, scroll_top, target_idx);
+            let pinned_y = pinned_top + target_frac * (pinned_bottom - pinned_top);
+            assert!(
+                (pinned_y - anchor_y).abs() <= 1.0,
+                "zoom {zoom}: pinned_y={pinned_y} drifted from anchor_y={anchor_y}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_out_from_page_90_pins_page_position() {
+        let heights = vec![841.89; 150];
+        let anchor_y = VP_TOP + VP_HEIGHT * 0.5;
+        let target_idx = 89; // 1-indexed page 90
+        let target_frac = 0.25;
+        let mut zoom = 0.7;
+        let mut scroll_top =
+            initial_scroll_for_page(&heights, zoom, target_idx, target_frac, anchor_y);
+
+        for next_zoom in [0.6, 0.5, 0.4] {
+            let page_idx = find_anchor_page(heights.len(), anchor_y, |i| {
+                Some(page_rect_y(&heights, zoom, scroll_top, i))
+            })
+            .unwrap();
+            assert_eq!(page_idx, target_idx);
+            let (old_top, old_bottom) = page_rect_y(&heights, zoom, scroll_top, page_idx);
+            let (frac_y, extra_dy) = capture_axis_anchor(anchor_y, old_top, old_bottom - old_top);
+
+            zoom = next_zoom;
+            let (new_top, new_bottom) = page_rect_y(&heights, zoom, scroll_top, page_idx);
+            scroll_top = compute_anchored_scroll_target(
+                scroll_top,
+                new_top,
+                new_bottom - new_top,
+                frac_y,
+                extra_dy,
+                anchor_y,
+            ) as f64;
+
+            let (pinned_top, pinned_bottom) = page_rect_y(&heights, zoom, scroll_top, target_idx);
+            let pinned_y = pinned_top + target_frac * (pinned_bottom - pinned_top);
+            assert!(
+                (pinned_y - anchor_y).abs() <= 1.0,
+                "zoom {zoom}: pinned_y={pinned_y} drifted from anchor_y={anchor_y}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_page_heights_and_horizontal_anchor_clamp_cleanly() {
+        let heights = vec![841.89, 595.28, 1200.0, 612.0, 841.89];
+        let anchor_y = VP_TOP + 220.0;
+        let zoom = 1.0;
+        let scroll_top = initial_scroll_for_page(&heights, zoom, 2, 0.6, anchor_y);
+        let (old_top, old_bottom) = page_rect_y(&heights, zoom, scroll_top, 2);
+        let (frac_y, extra_dy) = capture_axis_anchor(anchor_y, old_top, old_bottom - old_top);
+
+        let next_zoom = 1.4;
+        let (new_top, new_bottom) = page_rect_y(&heights, next_zoom, scroll_top, 2);
+        let next_scroll_top = compute_anchored_scroll_target(
+            scroll_top,
+            new_top,
+            new_bottom - new_top,
+            frac_y,
+            extra_dy,
+            anchor_y,
+        ) as f64;
+        let (pinned_top, pinned_bottom) = page_rect_y(&heights, next_zoom, next_scroll_top, 2);
+        let pinned_y = pinned_top + 0.6 * (pinned_bottom - pinned_top);
+        assert!((pinned_y - anchor_y).abs() <= 1.0);
+
+        // Horizontal zoom-in preserves cursor X; zooming out past left edge clamps at 0.
+        let (frac_x, extra_dx) = capture_axis_anchor(500.0, 100.0, 800.0);
+        assert_eq!((frac_x, extra_dx), (0.5, 0.0));
+        assert_eq!(
+            compute_anchored_scroll_target(200.0, 100.0, 1000.0, frac_x, extra_dx, 500.0),
+            300
+        );
+        assert_eq!(
+            compute_anchored_scroll_target(40.0, 100.0, 400.0, frac_x, extra_dx, 500.0),
+            0
+        );
+    }
+
+    #[test]
+    fn find_anchor_page_handles_gaps_edges_missing_and_empty() {
+        let rects = [(100.0, 300.0), (320.0, 520.0), (540.0, 740.0)];
+        assert_eq!(find_anchor_page(0, 200.0, |_| None), None);
+        assert_eq!(find_anchor_page(3, 50.0, |i| Some(rects[i])), Some(0));
+        assert_eq!(find_anchor_page(3, 250.0, |i| Some(rects[i])), Some(0));
+        assert_eq!(find_anchor_page(3, 309.0, |i| Some(rects[i])), Some(0));
+        assert_eq!(find_anchor_page(3, 311.0, |i| Some(rects[i])), Some(1));
+        assert_eq!(find_anchor_page(3, 900.0, |i| Some(rects[i])), Some(2));
+        // Missing middle element falls back to linear scan cleanly.
+        assert_eq!(
+            find_anchor_page(3, 600.0, |i| if i == 1 { None } else { Some(rects[i]) }),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn resolve_zoom_anchor_client_falls_back_to_viewport_center() {
+        assert_eq!(
+            resolve_zoom_anchor_client(100.0, 50.0, 800.0, 600.0, Some((250.0, 300.0))),
+            (250.0, 300.0)
+        );
+        assert_eq!(
+            resolve_zoom_anchor_client(100.0, 50.0, 800.0, 600.0, Some((950.0, 300.0))),
+            (500.0, 350.0)
+        );
+        assert_eq!(
+            resolve_zoom_anchor_client(100.0, 50.0, 800.0, 600.0, None),
+            (500.0, 350.0)
+        );
     }
 }
